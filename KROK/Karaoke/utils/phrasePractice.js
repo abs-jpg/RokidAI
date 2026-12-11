@@ -18,21 +18,25 @@ export function phraseLines(song) {
     .sort((a, b) => a.startMs - b.startMs)
 }
 
-function phraseNotes(song, line) {
+export function phraseNotes(song, line) {
   return (song.refNotes || [])
     .filter(note => Number.isFinite(note.midi) && note.startMs < line.endMs && note.endMs > line.startMs)
     .map(note => ({ ...note, startMs: Math.max(note.startMs, line.startMs), endMs: Math.min(note.endMs, line.endMs) }))
 }
 
-function clockLabel(ms, decimal = false) {
+export function clockLabel(ms, decimal = false) {
   const seconds = Math.floor(ms / 1000)
   const clock = Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0')
   return decimal ? clock + '.' + Math.floor((ms % 1000) / 100) : clock
 }
 
-function matchingText(text, category) {
+export function normalizePhraseText(text, category) {
   const normalized = text.normalize('NFKC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]/gu, '')
   return category === '中文' ? simplifyChartChinese(normalized) : normalized
+}
+
+export function alignPhraseMidi(midi, reference) {
+  return Number.isFinite(midi) && Number.isFinite(reference) ? midi + 12 * Math.round((reference - midi) / 12) : midi
 }
 
 export function scorePhrase(line, notes, frames, recognition, category) {
@@ -43,13 +47,17 @@ export function scorePhrase(line, notes, frames, recognition, category) {
   const pitchCoverage = expected ? Math.min(100, Math.round(pitchProfile.pitchedFrames * 100 / expected)) : null
   const allowedPitch = expected > 0 && pitchProfile.pitchedFrames >= Math.min(expected, 5) && pitchCoverage >= 20
   const text = String(recognition?.text || '').trim()
-  const recognized = matchingText(text, category)
-  const target = matchingText(line.text, category)
+  const recognized = normalizePhraseText(text, category)
+  const target = normalizePhraseText(line.text, category)
   const lyricMatch = recognized && target && voiced >= 3 ? calcLyricMatchScore(recognized, target) : null
   return {
     text,
     lyricMatch,
     pitchMatch: allowedPitch ? accuracy : null,
+    pitchDeviation: pitchProfile.pitchedFrames ? {
+      high: pitchProfile.averageHighDifference,
+      low: pitchProfile.averageLowDifference
+    } : null,
     pitchCoverage,
     recognitionState: recognition?.state || 'empty',
     voiced,
@@ -290,9 +298,8 @@ export class PhrasePractice {
     if (sampleAt >= line.startMs && sampleAt < line.endMs && !round.frames.has(sampleAt)) {
       const sample = input.sample(sampleAt)
       const reference = this.notes.find(note => note.startMs <= sampleAt && sampleAt < note.endMs)?.midi
-      const raw = sample.midi
       // Phrase practice follows the melody in the singer's octave. Full-song scoring keeps its original samples.
-      const midi = Number.isFinite(raw) && Number.isFinite(reference) ? raw + 12 * Math.round((reference - raw) / 12) : raw
+      const midi = alignPhraseMidi(sample.midi, reference)
       round.lastPoint = { timeMs: sampleAt, midi, reference, voiceActive: sample.voiceActive }
       round.frames.set(sampleAt, round.lastPoint)
       if (now >= (round.feedbackAt || 0)) {

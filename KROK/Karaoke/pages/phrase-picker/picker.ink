@@ -58,6 +58,8 @@ export default {
   onHide() {
     this.visible = false
     this.backInput?.cancel()
+    this.backRequest?.cancel?.()
+    this.backRequest = null
     if (this.input) clearDownloadInputPage(this.input)
     this.input = null
     this.aim?.unbindPage(this)

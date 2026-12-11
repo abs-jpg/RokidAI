@@ -1,5 +1,6 @@
 import wx from 'wx'
-import { isDownloadReturnEcho, isRecentReturn, isReturnKey, rememberDownloadReturn, takeDownloadInput } from './downloadReturn.js'
+import { clearDownloadConfirmEcho, isDownloadReturnEcho, isRecentReturn, isReturnKey, rememberDownloadConfirm, rememberDownloadReturn, takeDownloadInput } from './downloadReturn.js'
+import { navigatePage } from './pageNavigation.js'
 
 export const PHRASE_PICKER_URL = '/pages/phrase-picker/picker'
 const HOME_URL = '/pages/home/home'
@@ -8,14 +9,21 @@ const BOUNCE_MS = 60
 const HOST_RETURN_MS = 450
 
 export class PhraseBackInput {
-  constructor(back) {
+  constructor(back, confirm) {
     this.back = back
+    this.confirm = confirm
   }
 
   handle(event, pressed) {
     if (isReturnKey(event)) {
       if (isDownloadReturnEcho(event) || event.repeat) takeDownloadInput(event)
-      else if (!pressed) this.waitForHost(true)
+      else {
+        if (this.confirmTimer != null) {
+          rememberDownloadConfirm()
+          this.resetTap()
+        }
+        if (!pressed) this.waitForHost(true)
+      }
       return true
     }
     if (event.code !== 'GlobalHook' && event.key !== 'GlobalHook') return false
@@ -28,6 +36,15 @@ export class PhraseBackInput {
     if (gap >= BOUNCE_MS) {
       this.tapAt = now
       if (gap <= DOUBLE_TAP_MS) this.waitForHost(false)
+      else if (this.confirm) {
+        if (this.confirmTimer != null) clearTimeout(this.confirmTimer)
+        clearDownloadConfirmEcho()
+        this.confirmTimer = setTimeout(() => {
+          this.confirmTimer = null
+          rememberDownloadConfirm()
+          this.confirm()
+        }, DOUBLE_TAP_MS)
+      }
     }
     return true
   }
@@ -45,9 +62,16 @@ export class PhraseBackInput {
   }
 
   cancel() {
+    this.resetTap()
     if (this.timer == null) return
     clearTimeout(this.timer)
     this.timer = null
+  }
+
+  resetTap() {
+    if (this.confirmTimer != null) clearTimeout(this.confirmTimer)
+    this.confirmTimer = null
+    this.tapAt = null
   }
 }
 
@@ -56,16 +80,24 @@ export function leavePhrasePage(page) {
   page.leaving = true
   page.backInput?.cancel()
   rememberDownloadReturn()
+  const request = {}
+  page.backRequest = request
   const restore = () => {
-    if (!page.visible || page.unloaded) return
+    if (!page.visible || page.unloaded || page.backRequest !== request) return
+    page.backRequest = null
     page.leaving = false
-    page.setData({ statusText: '返回失败 · 请重试', errorText: '返回失败 · 请重试' })
+    const message = '返回失败 · 请重试'
+    page.setData({ statusText: message, hintText: message })
   }
-  wx.navigateBack({
+  const cancel = navigatePage(options => wx.navigateBack(options), {
     delta: 1, success: rememberDownloadReturn,
-    fail: () => {
-      if (!page.visible || page.unloaded) return
-      wx.redirectTo({ url: HOME_URL, success: rememberDownloadReturn, fail: restore })
+    fail: error => {
+      if (!page.visible || page.unloaded || page.backRequest !== request) return
+      if (error?.timedOut) restore()
+      else request.cancel = navigatePage(options => wx.redirectTo(options), {
+        url: HOME_URL, success: rememberDownloadReturn, fail: restore
+      })
     }
   })
+  if (!request.cancel) request.cancel = cancel
 }

@@ -62,7 +62,7 @@ function createPage(overrides = {}) {
   const runScheduled = (callbacks, id) => {
     const callback = callbacks.get(id)
     callbacks.delete(id)
-    callback?.()
+    return callback?.()
   }
   return {
     page,
@@ -199,9 +199,34 @@ async function main() {
   fitted.scheduleRecognitionDisplay('短字幕', true)
   assert.equal(fitted.data.asrDisplayFull, false, '未填满时应保留原本的左侧起点')
 
+  checkCumulativeRecognition()
   await checkRecognitionRecovery()
   checkBattlePitchDisplay()
   console.log('PASS  单人与联机 ASR 启动、长字幕续写、临时结果连续显示和断线恢复')
+}
+
+function checkCumulativeRecognition() {
+  const { page } = createPage()
+  const session = {}
+  page.recognition = session
+  page.applyRecognitionResult({
+    resultIndex: 1,
+    results: [{ 0: { transcript: '正在唱第一句' }, isFinal: false }]
+  }, session)
+  page.flushRecognitionDisplay()
+  assert.equal(page.data.asrDisplayText, '正在唱第一句', '单条回调的序号等于数组长度时也必须显示字幕')
+  const lyrics = Array.from({ length: 25 }, (_, index) => '歌词第 ' + (index + 1) + ' 段')
+  const results = count => lyrics.slice(0, count).map(transcript => ({ 0: { transcript }, isFinal: true }))
+  for (let index = 0; index < lyrics.length; index++) {
+    page.applyRecognitionResult({ resultIndex: index, results: results(index + 1) }, session)
+  }
+  page.applyRecognitionResult({ resultIndex: 0, results: results(lyrics.length) }, session)
+  assert.equal(page.recognizedFinalText, lyrics.join(' '), '累计回调中新对象包装的旧结果也只保留一次')
+  page.applyRecognitionResult({ resultIndex: lyrics.length, results: results(lyrics.length) }, session)
+  assert.equal(page.recognizedFinalText, lyrics.join(' '), '没有新增的回调不会重复追加唱词')
+  lyrics.push(lyrics.at(-1))
+  page.applyRecognitionResult({ resultIndex: lyrics.length - 1, results: results(lyrics.length) }, session)
+  assert.equal(page.recognizedFinalText, lyrics.join(' '), '新索引上的重复歌词仍是用户这次唱到的内容')
 }
 
 function checkBattlePitchDisplay() {
@@ -378,6 +403,17 @@ async function checkRecognitionRecovery() {
   page.stopRecognition()
   fixture.runTimeout(retry)
   assert.equal(sessions.length, 2, '返回或结束时必须取消重连')
+
+  await page.startRecognition()
+  const count = sessions.length
+  const recorder = recorders.at(-1)
+  for (let index = 0; index < 13; index++) recorder.ondataavailable({ data: { size: 10 } })
+  assert.equal(page.data.asrStatusText, '识别重连中', '音频积压时沿用原版重连')
+  fixture.runTimeout(page.asrRetryTimer)
+  await Promise.resolve()
+  assert.equal(sessions.length, count + 1)
+  sessions.at(-1).onresult({ resultIndex: 1, results: [{ 0: { transcript: '重新接上唱词' }, isFinal: true }] })
+  assert.match(page.data.asrDisplayText, /重新接上唱词$/, '重连后的单条 ASR 回调也显示在界面上')
 }
 
 main().catch(error => {

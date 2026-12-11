@@ -11,6 +11,10 @@ import { calcLiveScoreIncrement, countExpectedFrames, createPitchDetector, creat
 import { countLyricCharacters } from '../../utils/scoreEngine.js'
 import { getSongAudio, getSongFromLibrary, readDownloadedAudio } from '../../utils/songLibrary.js'
 import { localBattleStart, measureBattleClock, onBattleMessage, sendBattle } from '../../utils/battleClient.js'
+import { calculateSoloScore } from '../../utils/soloScore.js'
+import { MistakeJournal } from '../../utils/mistakeBook.js'
+import { navigatePage } from '../../utils/pageNavigation.js'
+import { isDownloadReturnEcho, takeDownloadInput } from '../../utils/downloadReturn.js'
 
 const WIDTH = 448
 const HEIGHT = 180
@@ -34,7 +38,6 @@ const NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 
 // 如果真机测试发现曲线整体提前/滞后，只调整 INPUT_LATENCY_MS 即可。
 const INPUT_LATENCY_MS = 25
 const MAX_CAPTURE_OFFSET_MS = 260
-const RECORDING_KEY = 'karaoke_last_recording'
 const BATTLE_PROGRESS_MS = 120
 const BATTLE_PITCH_GAP_MS = 500
 const BATTLE_DOT_DELAY_MS = 160
@@ -55,6 +58,18 @@ const ASR_MAX_PENDING_CHUNKS = 12
 const ASR_FINISH_TIMEOUT_MS = 1800
 const ASR_BLANK = '\u00A0'
 let textMeasureContext
+
+function closeAudioResource(message, close) {
+  try {
+    Promise.resolve(close()).catch(error => console.error(message, error))
+  } catch (error) {
+    console.error(message, error)
+  }
+}
+
+function createAttemptId() {
+  return Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)
+}
 
 function createPitchTrace(gapMs, delayMs) {
   return { points: [], shift: 0, candidate: null, gapMs, delayMs }
@@ -117,7 +132,9 @@ function measureAsrText(text) {
 
 function getRecognitionTail(text) {
   // 测量有限长度的尾部，避免把整场转写交给视图排版。
-  const characters = Array.from(text).slice(-96)
+  const tail = text.slice(-192)
+  const first = tail.charCodeAt(0)
+  const characters = Array.from(first >= 0xdc00 && first <= 0xdfff ? tail.slice(1) : tail).slice(-96)
   let start = 0
   let end = characters.length
   while (start < end) {
@@ -407,6 +424,10 @@ export default {
   },
 
   onKeyUp(event) {
+    if (isDownloadReturnEcho(event)) {
+      takeDownloadInput(event)
+      return
+    }
     if (this.data.phase === 'battleDone' && (event.code === 'GlobalHook' || event.key === 'GlobalHook')) {
       event.preventDefault()
       event.stopPropagation?.()
@@ -777,6 +798,7 @@ export default {
       const session = new SpeechRecognitionSession(options)
       this.recognition = session
       this.asrSeenFinalResults = new WeakSet()
+      this.asrFinalByIndex = new Map()
       session.onresult = event => this.applyRecognitionResult(event, session)
       session.onerror = event => this.recoverRecognition(feed, event.error || event.message)
       session.onend = () => this.recoverRecognition(feed, '识别会话已结束')
@@ -828,6 +850,16 @@ export default {
     const results = event?.results
     if (!results || !results.length) return
     if (!this.asrSeenFinalResults) this.asrSeenFinalResults = new WeakSet()
+    const knownFinals = this.asrFinalByIndex ??= new Map()
+    const first = results[0]
+    const firstText = String(first?.[0]?.transcript || '').trim()
+    const firstFinal = first?.isFinal ?? first?.[0]?.isFinal ?? true
+    // Some hosts send a single new result with a session-wide resultIndex.
+    // Only deduplicate by array position once the payload repeats a known final prefix.
+    const cumulative = results.length > 1 && firstFinal && knownFinals.get(0) === firstText
+    if (results.length > 1 && firstFinal && !cumulative) knownFinals.clear()
+    const offset = results.length === 1 && Number.isInteger(event.resultIndex) && event.resultIndex >= 0
+      ? event.resultIndex : 0
     const finalTranscripts = []
     let interim = ''
     for (let index = 0; index < results.length; index++) {
@@ -837,7 +869,9 @@ export default {
       if (!transcript) continue
       const isFinal = result.isFinal ?? alternative.isFinal ?? true
       if (isFinal) {
-        if (this.asrSeenFinalResults.has(result)) continue
+        const known = knownFinals.get(index + offset)
+        if (cumulative || known === undefined) knownFinals.set(index + offset, transcript)
+        if (this.asrSeenFinalResults.has(result) || (cumulative && known === transcript)) continue
         this.asrSeenFinalResults.add(result)
         finalTranscripts.push(transcript)
       } else {
@@ -847,8 +881,12 @@ export default {
     if (!finalTranscripts.length && !interim) return
     this.asrRetryCount = 0
     if (finalTranscripts.length) {
-      for (const transcript of finalTranscripts) {
-        this.recognizedFinalText = mergeRecognitionText(this.recognizedFinalText, transcript)
+      if (cumulative) {
+        this.recognizedFinalText = [this.recognizedFinalText, ...finalTranscripts].filter(Boolean).join(' ')
+      } else {
+        for (const transcript of finalTranscripts) {
+          this.recognizedFinalText = mergeRecognitionText(this.recognizedFinalText, transcript)
+        }
       }
       if (this.isBattle && this.battleExpectedLyricChars) {
         this.battleRecognizedChars = countLyricCharacters(this.recognizedFinalText)
@@ -905,7 +943,7 @@ export default {
     if (recorder && recorder.state !== 'inactive') {
       try { recorder.stop() } catch (error) { console.error('停止识别录音失败', error) }
     }
-    if (feed?.writer) feed.writer.abort().catch(() => {})
+    if (feed?.writer) closeAudioResource('释放语音识别失败', () => feed.writer.abort())
   },
 
   startCountdown() {
@@ -1019,6 +1057,9 @@ export default {
     if (this.playerTimeout != null) clearTimeout(this.playerTimeout)
     this.playerTimeout = null
     this.pitchTrack = []
+    if (!this.isBattle && !this.data.practiceOnly && (this.mode === 'guide' || this.mode === 'instrumental')) {
+      this.mistakeJournal = new MistakeJournal(wx, this.song, this.mode, createAttemptId())
+    }
     this.selfPitch = createPitchTrace(LOCAL_PITCH_GAP_MS, LOCAL_DOT_DELAY_MS)
     this.opponentPitch = this.isBattle ? createPitchTrace(BATTLE_PITCH_GAP_MS, BATTLE_DOT_DELAY_MS) : null
     this.lastPitchDrawMs = -Infinity
@@ -1171,6 +1212,7 @@ export default {
   updateRecording(elapsedMs = this.getElapsedMs()) {
     if (!Number.isFinite(elapsedMs) || elapsedMs < 0) return
     this.elapsedMs = elapsedMs
+    this.mistakeJournal?.capture(elapsedMs, this.pitchTrack, this.asrPendingDisplayText)
     const lyricPair = this.getLyricPair(elapsedMs)
     const lyricDisplay = this.getLyricDisplayChanges(lyricPair.current, lyricPair.next)
     const refNote = getRefNoteAt(this.song.refNotes, elapsedMs)
@@ -1465,36 +1507,42 @@ export default {
   },
 
   saveSoloRecording(completed, sungUntilMs) {
-    const attemptId = Date.now().toString(36) + '-' + Math.random().toString(36).slice(2)
-    try {
-      wx.setStorageSync(RECORDING_KEY, {
-        attemptId,
-        songId: this.song.id,
-        completed,
-        sungUntilMs,
-        chartVersion: this.song.chartVersion,
-        scoringVersion: SCORING_VERSION,
-        pitchTrack: this.pitchTrack,
-        recognizedText: this.getRecordingRecognitionText()
-      })
-    } catch (error) {
-      this.showError('保存本次演唱失败', error)
-      return
+    const journal = this.mistakeJournal
+    const attemptId = journal?.attempt.id ?? createAttemptId()
+    const recording = {
+      attemptId,
+      songId: this.song.id,
+      mode: this.mode,
+      completed,
+      sungUntilMs,
+      chartVersion: this.song.chartVersion,
+      scoringVersion: SCORING_VERSION,
+      pitchTrack: this.pitchTrack || [],
+      recognizedText: this.getRecordingRecognitionText()
     }
+    journal?.capture(sungUntilMs, recording.pitchTrack, recording.recognizedText, { ending: true, completed })
+    const mistakeAttempt = journal?.requestedLineCount ? journal.attempt : null
+    const entry = { song: this.song, recording, mistakeAttempt }
+    try {
+      entry.summary = calculateSoloScore(this.song, recording)
+    } catch (error) {
+      console.error('生成演唱成绩失败', error)
+    }
+    getApp().globalData.karaokeSoloResult = entry
     this.releaseAudio()
     this.attemptId = attemptId
-    this.setData({ phase: 'settling', currentLyric: '', nextLyric: '', asrDisplayText: ASR_BLANK, statusText: '正在打开成绩', hintText: '返回' })
+    this.setData({ phase: 'settling', currentLyric: '', nextLyric: '', asrDisplayText: ASR_BLANK, statusText: '演唱结束', hintText: '返回' })
     this.goToResult()
   },
 
   goToResult() {
     if (!this.attemptId || this.openingResult) return
     this.openingResult = true
-    wx.navigateTo({
-      url: '/pages/result/result?songId=' + this.song.id + '&attemptId=' + this.attemptId,
+    navigatePage(options => wx.navigateTo(options), {
+      url: '/pages/result/result?songId=' + encodeURIComponent(this.song.id) + '&attemptId=' + encodeURIComponent(this.attemptId),
       fail: error => {
         console.error('打开成绩页失败', error)
-        this.setData({ statusText: '未能打开成绩页', hintText: '确认重试 · 返回' })
+        if (this.visible && !this.leaving) this.setData({ statusText: '未能打开成绩页', hintText: '确认重试 · 返回' })
       },
       complete: () => { this.openingResult = false }
     })
@@ -1511,6 +1559,12 @@ export default {
   },
 
   releaseAudio() {
+    const journal = this.mistakeJournal
+    this.mistakeJournal = null
+    if (journal && !journal.closed) {
+      const elapsedMs = Math.max(this.elapsedMs || 0, this.lastPitchTime || 0)
+      journal.capture(elapsedMs, this.pitchTrack, this.getRecordingRecognitionText(), { ending: true })
+    }
     if (this.playerTimeout != null) clearTimeout(this.playerTimeout)
     if (this.countdownTimer != null) clearInterval(this.countdownTimer)
     if (this.drawRequest != null) cancelAnimationFrame(this.drawRequest)
@@ -1537,20 +1591,22 @@ export default {
     this.player = null
     this.browserAudio = null
     this.browserAudioPrimed = false
-    if (player) player.destroy()
+    if (player) closeAudioResource('释放伴奏播放器失败', () => player.destroy())
   },
 
   releaseMicrophone() {
     this.stopRecognition()
-    const context = this.audioContext
+    const { audioContext: context, source, mediaStream } = this
     this.audioContext = null
-    if (this.source) this.source.disconnect()
-    if (this.mediaStream) this.mediaStream.getTracks().forEach(track => track.stop())
-    if (context) context.close().catch(error => console.error('关闭音频失败', error))
     this.source = null
     this.mediaStream = null
     this.detectPitch = null
     this.detectVoice = null
+    if (source) closeAudioResource('断开录音输入失败', () => source.disconnect())
+    if (mediaStream) closeAudioResource('停止录音轨道失败', () => {
+      for (const track of mediaStream.getTracks()) closeAudioResource('停止录音失败', () => track.stop())
+    })
+    if (context) closeAudioResource('关闭音频失败', () => context.close())
   }
 }
 </script>

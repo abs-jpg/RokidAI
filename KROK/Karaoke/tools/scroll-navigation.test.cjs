@@ -18,6 +18,7 @@ const voiceCaptureSource = withoutImports(read('utils/voiceCommandCapture.js')).
 const phraseAudioSource = withoutImports(read('utils/phraseAudio.js')).replace(/^export /gm, '')
 const downloadPath = '/pages/download/download'
 const choicePath = '/pages/song-choice/choice'
+const bookPath = '/pages/mistake-book/book'
 assert.ok(app.pages.includes(downloadPath.slice(1)))
 assert.ok(app.pages.includes(choicePath.slice(1)))
 
@@ -107,12 +108,12 @@ function createTestApp(songs, globals = {}) {
         page = loadPage(choiceScript, {
           ...runtime, ...choice, ...guards, wx, getApp,
           getSongById: globals.getSongById || (() => null),
-          preloadSongAudio: globals.preloadSongAudio
+          preloadSongAudio: globals.preloadSongAudio, MISTAKE_BOOK_URL: bookPath
         })
       } else if (route.pathname === downloadPath) {
         page = loadPage(downloadScript, { wx, MusicDownload, ...guards })
       } else {
-        assert.ok(['/pages/leaderboard/leaderboard', '/pages/battle/battle'].includes(route.pathname))
+        assert.ok(['/pages/leaderboard/leaderboard', '/pages/battle/battle', bookPath].includes(route.pathname))
         page = { path: route.pathname }
       }
       stack.push(page)
@@ -135,7 +136,7 @@ function createTestApp(songs, globals = {}) {
       success?.()
     }
   }
-  const homeSongs = Array.from({ length: 20 }, (_, i) => ({ id: 'h' + i, bundled: true }))
+  const homeSongs = globals.homeSongs ?? Array.from({ length: 20 }, (_, i) => ({ id: 'h' + i, bundled: true }))
   const runtime = {
     console,
     performance: { now: () => now },
@@ -695,11 +696,42 @@ async function checkPartiallyDownloadedHome() {
   chooser.onTapChoice({ currentTarget: { dataset: { idx: 0 } } })
   assert.equal(chooser.data.choiceIndex, 1, '点按不可用版本不生效')
   key('ArrowUp')
+  assert.equal(chooser.data.choiceIndex, 3, '跳过未下载的版本后仍可选中错题本')
+  key('Enter')
+  assert.equal(current().path, bookPath)
+  key('Backspace')
+  assert.equal(current(), chooser, '从错题本退回原来的版本选择页')
+  advance(850)
+  key('ArrowDown')
   assert.equal(chooser.data.choiceIndex, 2, '备用按键导航会跳过未下载的版本')
   key('ArrowUp')
   key('Enter')
   assert.deepEqual(current().query, { songId: 'red-high-heels', mode: 'instrumental' })
   assert.equal(stack.length, 2, '从演唱页返回时直接进入首页')
+}
+
+async function checkRemovedBundledSongHome() {
+  const { songs, getSongById } = await import('../utils/songData.js')
+  assert.equal(getSongById('dao-xiang'), undefined)
+  const { home, current, key } = createTestApp([], {
+    homeSongs: songs,
+    async loadHomeCatalog() {
+      return { connected: true, songs: [
+        { id: 'dao-xiang', name: '稻香', downloadedVariants: { guide: true, instrumental: true } },
+        { id: 'red-high-heels', name: '红色高跟鞋', downloadedVariants: { instrumental: true } },
+        { id: 'not-downloaded', name: '未下载的歌' }
+      ] }
+    }
+  })
+  assert.equal(home.data.songs.length, 0, '冷启动不显示已移除的内置歌曲')
+  await home.refreshCatalog()
+  assert.equal(home.data.songs.length, 1)
+  assert.equal(home.data.songs[0].id, 'red-high-heels', '刷新后仍隐藏稻香，保留其他本机歌曲')
+  home.onTapSong({ currentTarget: { dataset: { idx: 0 } } })
+  assert.equal(current().data.choiceSongName, '红色高跟鞋')
+  assert.notEqual(current(), home)
+  key('Backspace')
+  assert.equal(current(), home)
 }
 
 async function checkHeadAiming() {
@@ -883,7 +915,7 @@ async function checkUnavailableCatalog() {
   const categories = openDownload()
   key('Enter')
   const chinese = current()
-  assert.ok(chinese.data.songs.some(song => song.id === 'dao-xiang'), '联网失败前应立即显示包内曲目摘要')
+  assert.ok(chinese.data.songs.some(song => song.id === 'dao-xiang'), '下载页仍显示服务器曲库的离线摘要')
   await new Promise(setImmediate)
   assert.ok(chinese.data.songs.some(song => song.id === 'dao-xiang'), '联网失败后保留曲目摘要')
   key('Backspace')
@@ -1036,6 +1068,7 @@ async function main() {
   await checkTempleFallback()
   await checkDownloadCancellation()
   await checkPartiallyDownloadedHome()
+  await checkRemovedBundledSongHome()
   await checkHeadAiming()
   checkGyroAimingHandoff()
   checkPageSensorAimingHandoff()

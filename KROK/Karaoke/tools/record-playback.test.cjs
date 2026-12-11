@@ -20,6 +20,7 @@ async function main() {
   const cardError = Object.assign(new Error('AudioContext.resume is unavailable while InkView target is _current'), { name: 'InvalidStateError' })
   const page = vm.runInNewContext(source, {
     performance: { now: () => now }, console: { error() {} },
+    isDownloadReturnEcho: () => false,
     setInterval(fn) { tick = fn; return 1 },
     clearInterval() {},
     setTimeout(callback) { const id = ++nextTimeout; timeouts.set(id, callback); return id },
@@ -228,7 +229,7 @@ async function main() {
   const engine = new Function('getRefNoteAt', pitchSource + '\nreturn { createPitchDetector, calcAccuracyScore, calcLiveScoreIncrement, countExpectedFrames, hzToMidi, PITCH_STEP_MS, SCORING_VERSION };')(getRefNoteAt)
   const intervals = new Map()
   let timerId = 0
-  let partialSaved = false
+  const app = { globalData: {} }
   let resultOpened = false
   let savedRecording
   let nextFrame
@@ -241,6 +242,9 @@ async function main() {
   }
   const recording = vm.runInNewContext(source, {
     ...engine, getRefNoteAt, performance, console,
+    getApp: () => app,
+    calculateSoloScore: () => ({}),
+    navigatePage: (send, options) => send(options),
     getLyricAt: (lyrics, timeMs) => lyrics.find(line => line.startMs <= timeMs && timeMs < line.endMs),
     setInterval(fn) { const id = ++timerId; intervals.set(id, fn); return id },
     clearInterval(id) { intervals.delete(id) }, clearTimeout() {}, cancelAnimationFrame() {},
@@ -248,7 +252,6 @@ async function main() {
     requestAnimationFrame(fn) { nextFrame = fn; return 1 },
     wx: {
       createCanvasContext() { return canvas },
-      setStorageSync(key, value) { partialSaved = true; savedRecording = value },
       navigateTo() { resultOpened = true }
     }
   })
@@ -270,7 +273,8 @@ async function main() {
   assert.equal(engine.calcAccuracyScore(recording.pitchTrack, recording.song.refNotes).score, 100)
   recording.pitchTrack = recording.pitchTrack.filter((_, i) => i % 5)
   recording.finishRecording(true)
-  assert.equal(partialSaved, true, '只使用实际记录到的采样继续评分')
+  savedRecording = app.globalData.karaokeSoloResult.recording
+  assert.equal(savedRecording.pitchTrack.length, 20, '只使用实际记录到的采样继续评分')
   assert.equal(resultOpened, true)
   assert.equal(recording.data.phase, 'settling')
   assert.equal(intervals.size, 0)
@@ -393,6 +397,7 @@ async function main() {
   assert.equal(recording.data.phase, 'finalizing')
   await new Promise(setImmediate)
   assert.deepEqual(finalOrder, ['write', 'close'])
+  savedRecording = app.globalData.karaokeSoloResult.recording
   assert.equal(savedRecording.recognizedText, '已经确认的前一句 最后一句')
   recording.recognizedFinalText = '后台最终结果'
   recording.asrPendingDisplayText = '后台最终结果最后临时结果'

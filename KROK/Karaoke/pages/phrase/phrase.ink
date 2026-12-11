@@ -6,6 +6,10 @@ import { phraseAimSession, SongChoice } from '../../utils/songChoice.js'
 import { PhrasePractice, practiceLayout } from '../../utils/phrasePractice.js'
 import { createPhrasePlayer, openPhraseCapture } from '../../utils/phraseAudio.js'
 import { leavePhrasePage, PHRASE_PICKER_URL, PhraseBackInput } from '../../utils/phraseNavigation.js'
+import { findMistakeLine, readMistakeAttempt } from '../../utils/mistakeBook.js'
+import { withDeadline } from '../../utils/deadline.js'
+
+const PRACTICE_LOAD_TIMEOUT_MS = 8000
 
 export default {
   data: {
@@ -17,38 +21,56 @@ export default {
   },
 
   async onLoad(query) {
+    this.fromMistakeBook = Boolean(query.mistakeAttemptId)
     const entry = phraseAimSession.current
     if (entry && entry.songId === query.songId) {
       this.aim = entry.aim
     }
     try {
-      const song = await getSongFromLibrary(query.songId)
+      const soloEntry = getApp().globalData.karaokeSoloResult
+      const liveEntry = query.mistakeAttemptId && soloEntry?.recording.attemptId === query.mistakeAttemptId &&
+        soloEntry.song.id === query.songId ? soloEntry : null
+      const currentSong = liveEntry?.song
+      const song = currentSong || await withDeadline(getSongFromLibrary(query.songId), PRACTICE_LOAD_TIMEOUT_MS, '加载歌谱超时 · 双击返回')
       if (this.unloaded) return
-      const modes = ['guide', 'instrumental'].filter(mode => song.bundled || String(query[mode]) === '1')
-      const versions = await Promise.all(modes.map(async mode => {
+      const attempt = query.mistakeAttemptId
+        ? (liveEntry?.mistakeAttempt || readMistakeAttempt(wx, query.mistakeAttemptId))
+        : null
+      const savedLine = attempt?.lines?.[Number(query.lineIndex)]
+      if (query.mistakeAttemptId && (attempt?.songId !== song.id || !savedLine)) throw new Error('找不到这句练唱记录')
+      const modes = ['guide', 'instrumental'].filter(mode => attempt || song.bundled || String(query[mode]) === '1')
+      const versions = await withDeadline(Promise.all(modes.map(async mode => {
         const audio = getSongAudio(song, mode)
         if (!audio) return [mode, null]
         const bytes = await readDownloadedAudio(song, mode).catch(() => null)
         return [mode, { ...audio, bytes }]
-      }))
+      })), PRACTICE_LOAD_TIMEOUT_MS, '读取音频超时 · 双击返回')
       if (this.unloaded) return
       const audio = Object.fromEntries(versions)
-      const source = audio.guide || audio.instrumental
+      const preferred = audio[attempt?.mode]
+      const local = attempt && Object.values(audio).find(version => version?.bytes)
+      const source = (preferred?.bytes ? preferred : local) || preferred || audio.guide || audio.instrumental
       if (!source) throw new Error('没有可用的已下载音频')
       this.layout = practiceLayout(globalThis.innerWidth, globalThis.innerHeight)
-      this.model = new PhrasePractice(song, {
+      const model = new PhrasePractice(song, {
         openPlayer(fromMs, _listen, onEnd, onError) {
           return createPhrasePlayer(source, fromMs, onEnd, onError)
         },
         openInput: onPartial => openPhraseCapture(onPartial, song.category),
         update: view => this.updatePractice(view)
       })
+      const retryIndex = savedLine ? findMistakeLine(model.lines, savedLine) : 0
+      if (savedLine && retryIndex < 0) throw new Error('当前曲谱里找不到这句歌词')
+      this.model = model
       this.setData({
         loaded: true, width: this.layout.width, height: this.layout.height, compact: this.layout.compact,
         controls: this.layout.boxes,
-        audioHint: audio.guide ? '' : '未下载歌词版 · 当前播放伴奏'
+        audioHint: attempt
+          ? (source === audio.instrumental ? '当前播放伴奏版' : '')
+          : (audio.guide ? '' : '未下载歌词版 · 当前播放伴奏')
       })
-      this.model.emit()
+      if (savedLine) this.model.select(retryIndex)
+      else this.model.emit()
       this.startAim()
     } catch (error) {
       this.stopAim()
@@ -59,7 +81,8 @@ export default {
   onShow() {
     this.visible = true
     this.leaving = false
-    this.backInput = new PhraseBackInput(() => this.back())
+    this.backInput = new PhraseBackInput(() => this.back(),
+      this.fromMistakeBook ? () => this.confirmByKey() : undefined)
     this.input = { handleInput: (event, pressed) => this.handleInput(event, pressed) }
     setDownloadInputPage(this.input)
     if (this.pickerRequest) {
@@ -87,6 +110,8 @@ export default {
 
   releasePage() {
     this.backInput?.cancel()
+    this.backRequest?.cancel?.()
+    this.backRequest = null
     if (this.input) clearDownloadInputPage(this.input)
     this.input = null
     this.aim?.unbindPage(this)
@@ -157,6 +182,7 @@ export default {
   onTapControl(event) {
     const target = Number(event.currentTarget.dataset.index)
     if (!this.visible || this.leaving) return
+    this.backInput?.resetTap()
     if (target === 1 && this.data.canStop) this.model?.stop()
     else if (this.data.fallback) this.confirmChoice(target)
   },
@@ -170,16 +196,23 @@ export default {
     const code = event.code || event.key
     const { choiceAvailable, choiceIndex } = this.data
     if (code === 'Enter' || code === 'NumpadEnter') {
-      if (this.data.canStop && (!this.data.fallback || choiceIndex === 1)) this.model?.stop()
-      else if (this.data.fallback) this.confirmChoice(choiceIndex)
+      if (this.backInput?.confirmTimer == null) this.confirmByKey()
       return
     }
     if (!this.data.fallback) return
     const step = { ArrowUp: -1, ArrowDown: 1, ArrowLeft: -1, ArrowRight: 1 }[code]
     if (!step || !choiceAvailable.some(Boolean)) return
+    this.backInput?.resetTap()
     let index = choiceIndex
     do { index = (index + choiceAvailable.length + step) % choiceAvailable.length } while (!choiceAvailable[index])
     this.setChoiceFocus(index)
+  },
+
+  confirmByKey() {
+    if (!this.visible || this.leaving) return
+    const { canStop, fallback, choiceIndex } = this.data
+    if (canStop && (!fallback || choiceIndex === 1)) this.model?.stop()
+    else if (fallback) this.confirmChoice(choiceIndex)
   },
 
   back() {

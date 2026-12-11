@@ -11,13 +11,14 @@ let profileMode = 'error'
 let profileId = 'verified-user'
 let uploadStatus = 201
 let uploadError
+let storageApi
 const uploads = []
 const token = 'a'.repeat(64)
 
 function load() {
   return vm.runInNewContext(source + '\n;({submitScore,flushPendingScores,getPlayerToken,scoreUploadMessage,getScoreUploadBlock})', {
     SCORING_VERSION: 2, LEADERBOARD_API_URL: 'https://example.test',
-    AbortController, setTimeout, clearTimeout,
+    AbortController, setTimeout, clearTimeout, ...storageApi,
     console: { error() {} },
     wx: {
       getStorageSync: key => memory.has(key) ? JSON.parse(JSON.stringify(memory.get(key))) : undefined,
@@ -40,6 +41,7 @@ function load() {
 }
 
 async function main() {
+  storageApi = await import('../utils/asyncStorage.js')
   const first = load()
   const entry = {
     attemptId: 'pending-0001', songId: 'test-song', chartVersion: 1, scoringVersion: 2,
@@ -96,14 +98,14 @@ async function main() {
     .replace(/^import .*$/gm, '').replace('export default', 'page =')
   let finishSubmit
   const resultPage = vm.runInNewContext(resultSource, {
-    console, submitScore: () => new Promise(resolve => { finishSubmit = resolve })
+    console, clearDownloadInputPage() {}, submitScore: () => new Promise(resolve => { finishSubmit = resolve })
   })
   resultPage.setData = update => {
     assert.equal(Boolean(resultPage.unloaded), false, 'submission must not update an unloaded result page')
     Object.assign(resultPage.data, update)
   }
   assert.equal(resultPage.data.actionLabels[0], '上传成绩')
-  resultPage.song = { id: 'test-song' }
+  resultPage.summary = { upload: entry, samples: [] }
   const pendingSubmit = resultPage.doSubmit()
   resultPage.onUnload()
   finishSubmit({ uploaded: true, message: 'uploaded' })
@@ -113,24 +115,14 @@ async function main() {
   const latest = load()
   const endToEndPage = vm.runInNewContext(resultSource, {
     console,
-    submitScore: latest.submitScore,
-    calcAccuracyScore: () => ({ score: 80, accuracy: 90, coverage: 90 }),
-    getGrade: () => ({ grade: 'A', label: '优秀' }),
-    encodePitchTrack: () => [[0, 60, 1]],
-    buildPracticeFeedback: () => [],
-    playFeedbackSpeech() {},
-    wx: { getStorageSync: () => ({ ...entry, attemptId: 'auto-solo', pitchTrack: [{}] }) }
+    submitScore: latest.submitScore
   })
-  endToEndPage.song = { id: 'test-song', chartVersion: 1, refNotes: [{}] }
-  endToEndPage.attemptId = 'auto-solo'
+  endToEndPage.summary = { upload: { ...entry, attemptId: 'manual-solo' }, samples: [[0, 60, 1]] }
   endToEndPage.setData = (update, callback) => { Object.assign(endToEndPage.data, update); callback?.() }
-  const beforeAuto = uploads.length
-  endToEndPage.calculateScore()
-  endToEndPage.calculateScore()
-  await latest.flushPendingScores()
-  await new Promise(setImmediate)
-  assert.equal(uploads.length, beforeAuto + 1, '单人完整演唱结算自动提交，仅提交一次')
-  assert.equal(uploads.at(-1).attemptId, 'auto-solo')
+  const beforeManualUpload = uploads.length
+  await Promise.all([endToEndPage.doSubmit(), endToEndPage.doSubmit()])
+  assert.equal(uploads.length, beforeManualUpload + 1, '重复按上传只提交一次')
+  assert.equal(uploads.at(-1).attemptId, 'manual-solo')
   assert.match(endToEndPage.data.submitMsg, /已保存到服务器排行榜/)
   assert.equal(endToEndPage.data.actionLabels[0], '已上传')
   const partial = await latest.submitScore({ ...entry, completed: false, attemptId: 'partial-solo' }, [[0, 60, 1]])
@@ -140,7 +132,7 @@ async function main() {
   uploadError = 'NOT_ELIGIBLE'
   const missingWords = await latest.submitScore({ ...entry, coverage: 0, attemptId: 'silent-asr' }, [[0, 60, 1]])
   assert.equal(missingWords.message, '服务器未识别到有效唱词')
-  assert.equal(uploads.length, beforeAuto + 2, '完整演唱应提交给服务器判断，即使本地覆盖率是零')
+  assert.equal(uploads.length, beforeManualUpload + 2, '完整演唱应提交给服务器判断，即使本地覆盖率是零')
   uploadStatus = 413
   uploadError = undefined
   const large = await latest.submitScore({ ...entry, attemptId: 'large-solo' }, [[0, 60, 1]])
@@ -150,7 +142,7 @@ async function main() {
   uploadStatus = 201
   await latest.flushPendingScores()
   assert.equal(memory.get(pendingKey).length, 0)
-  console.log('PASS  完整演唱自动提交，只在服务器确认后标记已上传，413 响应保留待上传成绩')
+  console.log('PASS  上传按钮只提交一次，只在服务器确认后标记已上传，413 响应保留待上传成绩')
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1 })

@@ -4,6 +4,7 @@ import { getSongById } from '../../utils/songData.js'
 import { preloadSongAudio } from '../../utils/songLibrary.js'
 import { clearDownloadInputPage, isDownloadReturnEcho, isRecentReturn, isReturnKey, rememberDownloadReturn, setDownloadInputPage, takeDownloadInput } from '../../utils/downloadReturn.js'
 import { phraseAimSession, SongChoice, songChoiceLayout } from '../../utils/songChoice.js'
+import { MISTAKE_BOOK_URL } from '../../utils/mistakeBook.js'
 
 const DOUBLE_TAP_MS = 350
 const TOUCH_BOUNCE_MS = 60
@@ -52,7 +53,7 @@ export default {
     choiceReady: false,
     choiceFallback: false,
     choiceIndex: -1,
-    choiceAvailable: [false, false, true],
+    choiceAvailable: [false, false, true, true],
     choiceWidth: 448,
     choiceHeight: 328,
     choiceCompact: false,
@@ -64,7 +65,8 @@ export default {
     choiceOptions: [
       { value: 'guide', label: '带歌词版', desc: '伴奏与跟唱引导' },
       { value: 'instrumental', label: '伴奏版', desc: '纯伴奏 · 自己唱' },
-      { value: 'phrase', label: '练这一句', desc: '逐句跟唱 · 核对唱词和音准' }
+      { value: 'phrase', label: '练这一句', desc: '逐句跟唱 · 核对唱词和音准' },
+      { value: 'book', label: '错题本', desc: '查看逐句成绩 · 重练' }
     ]
   },
 
@@ -80,7 +82,7 @@ export default {
       choiceSongName: name,
       choiceTitleWidth: titleWidth,
       choiceTitleScrollStyle: titleScrollStyle(name, this.layout.compact ? 16 : 23, titleWidth),
-      choiceAvailable: entry ? [...entry.versions, true] : [false, false, false],
+      choiceAvailable: entry ? [...entry.versions, true, true] : [false, false, false, false],
       choiceWidth: this.layout.width,
       choiceHeight: this.layout.height,
       choiceCompact: this.layout.compact,
@@ -219,6 +221,16 @@ export default {
     const songId = encodeURIComponent(this.songId)
     this.choosing = aim
 
+    if (option.value === 'book') {
+      wx.navigateTo({ url: MISTAKE_BOOK_URL, fail: () => {
+        if (!this.visible) return
+        this.choosing = null
+        aim.requireMove()
+        this.setData({ choiceHint: '无法打开错题本 · 请重试' })
+      } })
+      return
+    }
+
     if (option.value === 'phrase') {
       const [guide, instrumental] = this.data.choiceAvailable
       aim.unbindPage(this)
@@ -297,6 +309,11 @@ export default {
           style="{{choiceBoxes[2].style}}" bindtap="onTapChoice" data-idx="2">
           <text class="choice-label">{{choiceOptions[2].label}}</text>
           <text class="choice-desc">{{choiceOptions[2].desc}}</text>
+        </view>
+        <view class="choice-option {{choiceIndex === 3 ? 'choice-active' : ''}}"
+          style="{{choiceBoxes[3].style}}" bindtap="onTapChoice" data-idx="3">
+          <text class="choice-label">{{choiceOptions[3].label}}</text>
+          <text class="choice-desc">{{choiceOptions[3].desc}}</text>
         </view>
         <view class="choice-footer">
           <text class="choice-hint">{{choiceHint}}</text>

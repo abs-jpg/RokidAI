@@ -18,6 +18,7 @@ assert.doesNotMatch(resultSource, /完整度 · 80%|音准 · 20%|class="sub-sco
 assert.match(resultSource, /class="score-num"/)
 assert.match(resultSource, /class="summary-text"/)
 assert.match(resultSource, />用户点评</)
+assert.deepEqual([...resultSource.matchAll(/bindtap="onTapAction" data-idx="(\d)"/g)].map(match => match[1]), ['0', '1', '2', '3'])
 
 const pitchSource = readFileSync(join(__dirname, '../utils/pitchEngine.js'), 'utf8')
   .replace(/^import .*$/gm, '')
@@ -151,27 +152,13 @@ async function checkSpeech() {
   assert.equal(played.length, 0, '离开页面后才合成好的语音不能继续播放')
   assert.equal(controllers[0].aborted, true)
 
-  const pitchProfile = profileFor(() => -1)
-  const recording = { songId: 'example', attemptId: 'solo1', pitchTrack: [], completed: true, recognizedText }
-  const page = vm.runInNewContext(setupSource('../pages/result/result.ink'), {
-    ...api, playFeedbackSpeech,
-    calcAccuracyScore: () => ({ accuracy: 78, coverage: 90, pitchProfile }),
-    getGrade: () => ({ grade: 'A', label: '优秀' }),
-    submitScore: async () => ({ uploaded: false, message: '当前版本未配置排行榜服务器' }),
-    encodePitchTrack: () => [],
-    wx: { getStorageSync: () => recording }
+  const { calculateSoloScore } = await import('../utils/soloScore.js')
+  const pitchTrack = Array.from({ length: 30 }, (_, index) => ({ timeMs: index * 40 + 20, midi: 59 }))
+  const { view } = calculateSoloScore({ id: 'example', lyrics, refNotes }, {
+    attemptId: 'solo1', pitchTrack, completed: true, scoringVersion: 5, recognizedText
   })
-  page.song = { id: 'example', lyrics, refNotes }
-  page.attemptId = 'solo1'
-  page.setData = (patch, callback) => { Object.assign(page.data, patch); callback?.() }
-  page.calculateScore()
-  page.calculateScore()
-  assert.equal(controllers.length, 2, '同一成绩只自动播报一次')
-  resolveTask()
-  await loop()
-  assert.deepEqual(played, [page.data.feedback.join(' ')], '只朗读用户点评，不读分数和按钮')
-  page.onHide()
-  assert.equal(destroyed, 1)
+  assert.equal(view.feedback.length, 2)
+  assert.match(view.feedback[1], /低约 1\.0 个半音/)
 
   const battle = vm.runInNewContext(setupSource('../pages/record/record.ink'), {
     console, performance,
@@ -210,11 +197,11 @@ async function checkSpeech() {
   assert.equal(battle.data.battleResultOutcome, 'draw')
   assert.equal(battle.data.battleResultTitle, '平局')
   assert.equal(battle.battleCheerSide, 'B')
-  assert.equal(controllers.length, 2, '只有单人练习会自动播报')
-  assert.equal(played.length, 1)
+  assert.equal(controllers.length, 1, '联机结算没有触发语音合成')
+  assert.equal(played.length, 0)
   battle.onUnload()
-  assert.equal(destroyed, 1)
-  console.log('PASS  单人逐句纠正、音准建议与播报，联机胜负与平局结算')
+  assert.equal(destroyed, 0)
+  console.log('PASS  单人逐句纠正和音准建议、语音取消、联机胜负与平局结算')
 }
 
 checkSpeech().catch(error => { console.error(error); process.exitCode = 1 })

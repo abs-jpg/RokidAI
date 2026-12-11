@@ -23,7 +23,8 @@ export function songChoiceLayout(viewportWidth, viewportHeight) {
   const boxes = [
     { x: leftCenter - gap - cardWidth, y: top },
     { x: leftCenter + gap, y: top },
-    { x: Math.floor((width - cardWidth) / 2), y: bottom }
+    { x: leftCenter - gap - cardWidth, y: bottom },
+    { x: leftCenter + gap, y: bottom }
   ].map(({ x, y }) => ({
     x, y, width: cardWidth, height: cardHeight,
     style: `left:${x}px;top:${y}px;width:${cardWidth}px;height:${cardHeight}px;`

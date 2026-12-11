@@ -66,7 +66,7 @@ export default {
     try {
       const result = await loadSongCatalog()
       if (this.unloaded) return
-      const playable = result.songs.filter(song => availableVersions(song).some(Boolean))
+      const playable = result.songs.filter(song => song.id !== 'dao-xiang' && availableVersions(song).some(Boolean))
       const songCount = playable.length
       const destinations = navItems(result.connected || isServerConnected())
       const selectedUrl = this.data.navItems[this.data.selectedIdx - this.data.songCount]?.url

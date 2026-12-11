@@ -2,6 +2,7 @@ import wx from 'wx';
 import { createOpenAPI } from 'open';
 import { LEADERBOARD_API_URL, LEADERBOARD_API_URLS } from './leaderboardConfig.js';
 import { SCORING_VERSION } from './pitchEngine.js';
+import { readStorage, writeStorage } from './asyncStorage.js';
 
 const STORAGE_KEY = 'karaoke_leaderboard';
 const SERVER_URL = LEADERBOARD_API_URL.trim().replace(/\/+$/, '');
@@ -18,6 +19,7 @@ let registration;
 let profilePromise;
 let accountNotice = '';
 let flushing;
+let pendingMutation = Promise.resolve();
 
 /**
  * 从本地存储读取排行榜数据
@@ -236,9 +238,19 @@ function scoreUploadMessage(errorCode) {
   }
 }
 
-function readPending() {
-  const list = wx.getStorageSync(PENDING_KEY);
+async function readPending() {
+  const list = await readStorage(wx, PENDING_KEY);
   return Array.isArray(list) ? list : [];
+}
+
+function updatePending(change) {
+  const update = pendingMutation.then(async () => {
+    const current = await readPending();
+    const next = change(current);
+    if (next !== current) await writeStorage(wx, PENDING_KEY, next);
+  });
+  pendingMutation = update.catch(() => {});
+  return update;
 }
 
 function getScoreUploadBlock(entry) {
@@ -255,7 +267,8 @@ export function flushPendingScores() {
     if (!isServerConnected()) return results;
     const visited = new Set();
     for (;;) {
-      const item = readPending().find(item => !visited.has(item.entry.attemptId) &&
+      await pendingMutation;
+      const item = (await readPending()).find(item => !visited.has(item.entry.attemptId) &&
         (!item.owner || item.owner === readBinding()));
       if (!item) return results;
       const id = item.entry.attemptId;
@@ -277,7 +290,7 @@ export function flushPendingScores() {
           });
           return results;
         }
-        wx.setStorageSync(PENDING_KEY, readPending().filter(value => value.entry.attemptId !== id));
+        await updatePending(pending => pending.filter(value => value.entry.attemptId !== id));
         results.set(id, { uploaded, message });
       } catch (error) {
         console.error('pending score upload failed', error);
@@ -302,14 +315,16 @@ export async function submitScore(entry, samples) {
 
   let queued = false;
   try {
-    const pending = readPending();
-    if (!pending.some(item => item.entry.attemptId === entry.attemptId)) {
+    let full = false;
+    await updatePending(pending => {
+      if (pending.some(item => item.entry.attemptId === entry.attemptId)) return pending;
       if (pending.length >= MAX_PENDING_SCORES) {
-        return { uploaded: false, retryable: true, message: '待上传空间已满 · 联网后确认重试' };
+        full = true;
+        return pending;
       }
-      pending.push({ entry, samples, owner: readBinding() });
-      wx.setStorageSync(PENDING_KEY, pending);
-    }
+      return [...pending, { entry, samples, owner: readBinding() }];
+    });
+    if (full) return { uploaded: false, retryable: true, message: '待上传空间已满 · 联网后确认重试' };
     queued = true;
     const results = await flushPendingScores();
     const result = results.get(entry.attemptId);

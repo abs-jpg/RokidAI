@@ -151,9 +151,10 @@ async function checkPractice() {
 }
 
 async function checkPhrasePage() {
-  const { PhrasePractice, practiceLayout } = await import('../utils/phrasePractice.js')
+  const mistakeBook = await import('../utils/mistakeBook.js')
+  const { PhrasePractice, practiceLayout, clockLabel } = await import('../utils/phrasePractice.js')
   const chart = {
-    category: '中文', durationMs: 8000,
+    id: 'seven-lines', name: '七句', category: '中文', durationMs: 8000,
     lyrics: Array.from({ length: 7 }, (_, index) => ({
       text: `第 ${index + 1} 句`, startMs: (index + 1) * 1000, endMs: (index + 2) * 1000
     }))
@@ -166,6 +167,7 @@ async function checkPhrasePage() {
   let nextTimer = 0
   let programBacks = 0
   const pending = new Map()
+  const storage = new Map()
   const app = { globalData: {} }
   const phraseAimSession = { current: null }
   const home = {}
@@ -174,10 +176,12 @@ async function checkPhrasePage() {
   const guardSource = fs.readFileSync(path.join(__dirname, '../utils/downloadReturn.js'), 'utf8')
     .replace(/^export /gm, '')
   const guards = vm.runInNewContext(guardSource + '\n;({ clearDownloadInputPage, isDownloadReturnEcho, ' +
-    'isReturnKey, isRecentReturn, rememberDownloadReturn, setDownloadInputPage, takeDownloadInput, forwardDownloadInput })',
+    'clearDownloadConfirmEcho, rememberDownloadConfirm, isReturnKey, isRecentReturn, rememberDownloadReturn, ' +
+    'setDownloadInputPage, takeDownloadInput, forwardDownloadInput })',
     { Date: { now: () => now } })
   const runtime = {
     ...guards,
+    ...mistakeBook,
     performance: { now: () => now },
     setTimeout(callback, delay) {
       const id = ++nextTimer
@@ -188,15 +192,20 @@ async function checkPhrasePage() {
     getApp: () => app,
     phraseAimSession,
     wx: {
-      navigateTo({ url }) {
-        assert.equal(url, '/pages/phrase-picker/picker')
+      getStorageSync(key) { return storage.get(key) },
+      setStorageSync(key, value) { storage.set(key, value) },
+      getStorage({ key, success }) { success({ data: storage.get(key) }) },
+      setStorage({ key, data, success }) { storage.set(key, data); success() },
+      navigateTo({ url, complete }) {
+        const route = new URL(url, 'https://test.invalid')
         const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '../app.json'), 'utf8'))
-        assert.ok(manifest.pages.includes(url.slice(1)))
-        current().onHide()
-        const picker = createPage('phrase-picker/picker')
-        stack.push(picker)
-        picker.onLoad()
-        picker.onShow()
+        assert.ok(manifest.pages.includes(route.pathname.slice(1)))
+        current().onHide?.()
+        const page = createPage(route.pathname.slice('/pages/'.length))
+        stack.push(page)
+        page.ready = Promise.resolve(page.onLoad(Object.fromEntries(route.searchParams)))
+        page.onShow()
+        complete?.()
       },
       navigateBack({ delta, success, fail }) {
         programBacks++
@@ -218,7 +227,7 @@ async function checkPhrasePage() {
     async getSongFromLibrary() { return chart },
     getSongAudio(_song, mode) { return { src: mode + '.ogg' } },
     async readDownloadedAudio() { return null },
-    practiceLayout,
+    practiceLayout, clockLabel,
     createPhrasePlayer: source => source,
     SongChoice: class {
       constructor(page, layout) { this.page = page; this.layout = layout }
@@ -232,6 +241,9 @@ async function checkPhrasePage() {
   }
   const navigation = fs.readFileSync(path.join(__dirname, '../utils/phraseNavigation.js'), 'utf8')
     .replace(/^import[^\n]*\n/gm, '').replace(/^export /gm, '')
+  const pageNavigation = fs.readFileSync(path.join(__dirname, '../utils/pageNavigation.js'), 'utf8').replace(/^export /gm, '')
+  Object.assign(runtime, { navigatePage: vm.runInNewContext(pageNavigation + '\nnavigatePage', runtime),
+    withDeadline: (await import('../utils/deadline.js')).withDeadline })
   Object.assign(runtime, vm.runInNewContext(navigation + '\n;({ PHRASE_PICKER_URL, PhraseBackInput, leavePhrasePage })', runtime))
 
   function createPage(route = 'phrase/phrase') {
@@ -376,6 +388,37 @@ async function checkPhrasePage() {
   advance(500)
   assert.equal(current(), home, '只派发镜腿触摸的宿主由备用返回处理')
   assert.equal(programBacks, beforeRawBack + 1)
+
+  await mistakeBook.saveMistakeAttempt(runtime.wx, {
+    id: 'previous-attempt', songId: chart.id, songName: chart.name, mode: 'instrumental',
+    lines: mistakeBook.scoreMistakeLines(chart, [])
+  })
+  runtime.wx.navigateTo({ url: mistakeBook.MISTAKE_BOOK_URL })
+  const history = current()
+  assert.equal(history.data.rows[0].label, '七句 · 第 1 次')
+  press('Enter', { delay: 450 })
+  const details = current()
+  assert.equal(details.data.rows.length, 3)
+  assert.equal(details.data.rows[0].time, '0:01')
+  assert.equal(details.data.pageLabel, '1 / 3 页')
+  assert.equal(details.data.rows[0].lyrics, '—')
+  press('ArrowDown')
+  press('ArrowRight', { delay: 80 })
+  assert.equal(details.data.selectedIdx, 1, '同一次滑动只选下一句')
+  press('Enter')
+  const retry = current()
+  await retry.ready
+  assert.equal(retry.model.index, 1, '从错题本进入时定位到所选句')
+  assert.equal(retry.model.services.openPlayer(2000, false).src, 'instrumental.ogg', '重练沿用伴奏版')
+  press('GlobalHook')
+  press('GlobalHook', { delay: 150, appOnly: true })
+  assert.equal(press('Backspace', { delay: 100, hostDefault: true }), false)
+  assert.equal(current(), details)
+  assert.equal(press('Backspace', { appOnly: true, hostDefault: true }), true, '补发的返回键不会跳过逐句成绩')
+  press('Backspace', { delay: 450, hostDefault: true })
+  assert.equal(current(), history)
+  press('Backspace', { delay: 450, hostDefault: true })
+  assert.equal(current(), home)
 }
 
 async function checkNativeAudio() {

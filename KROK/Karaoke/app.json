@@ -9,6 +9,7 @@
     "pages/phrase/phrase",
     "pages/phrase-picker/picker",
     "pages/result/result",
+    "pages/mistake-book/book",
     "pages/leaderboard/leaderboard",
     "pages/battle/battle",
     "pages/download/download"
