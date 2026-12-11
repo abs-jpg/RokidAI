@@ -1,0 +1,10 @@
+{
+  "name": "az-last-meters",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "aix check .",
+    "preview": "aix preview .",
+    "pack": "aix pack . -o last-meters.aix"
+  }
+}
